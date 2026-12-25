@@ -1,0 +1,360 @@
+# ERP MCP Server: tool contract (draft v0.1)
+# Owner: Backend team (server). Consumer: AI Service (MCP client).
+# Transport: MCP over streamable HTTP. Every call carries the user context in `_meta.erp_mind`
+# (request_id, session_id, user_id, role) next to the service token. [Open] Confirm in week 1 whether the SDK
+# makes request headers easier than `_meta`; the content of the context does not change.
+version: 0.2.0
+conventions:
+  errors: >
+    A failed call returns an MCP error result whose text is a JSON object
+    {code, message}. Codes: UNSAFE_SQL, SQL_ERROR, TIMEOUT, FORBIDDEN, NOT_FOUND,
+    VALIDATION_ERROR, INTERNAL.
+    [Proposed] Mapping to the public ErrorCode after retries: UNSAFE_SQL -> UNSAFE_SQL,
+    TIMEOUT -> TOOL_UNAVAILABLE, SQL_ERROR -> INTERNAL.
+  limits: >
+    Read tools enforce a statement timeout of 10 s and a hard row cap. No tool
+    accepts raw SQL except run_readonly_query.
+  roles: >
+    Every tool re-checks the role from the user context. analyst may call all read
+    tools but not create_approval_request.
+  writes: >
+    The only tool with a side effect is create_approval_request, and it can only insert
+    a pending request (the SQL function erp.create_approval_request).
+
+definitions:
+  Finding:
+    type: object
+    required: [anomaly_type, severity, account_id, transaction_ids, reason]
+    properties:
+      anomaly_type:
+        type: string
+        enum: [duplicate_card_payment, extreme_amount, rapid_repeat, off_hours_atm_burst, large_transfer]
+      severity:
+        type: string
+        enum: [low, medium, high]
+      account_id: {type: integer}
+      transaction_ids:
+        type: array
+        items: {type: integer}
+      reason: {type: string}
+      evidence:
+        type: object
+        additionalProperties: true
+    additionalProperties: false
+
+tools:
+  - name: get_schema
+    description: >
+      Returns the objects of the semantic layer with column types, descriptions in
+      English and Arabic, and caveats (for example NULL merchants, mixed currencies).
+    side_effects: none
+    allowed_roles: [risk_ops, analyst, admin]
+    input_schema:
+      type: object
+      properties:
+        objects:
+          type: array
+          description: Restrict the answer to these object names. Omit for all.
+          items: {type: string}
+      additionalProperties: false
+    output_schema:
+      type: object
+      required: [objects]
+      properties:
+        objects:
+          type: array
+          items:
+            type: object
+            required: [name, kind, columns]
+            properties:
+              name: {type: string}
+              kind: {type: string, enum: [view, table]}
+              columns:
+                type: array
+                items:
+                  type: object
+                  required: [name, type]
+                  properties:
+                    name: {type: string}
+                    type: {type: string}
+                    description_en: {type: string}
+                    description_ar: {type: [string, 'null']}
+                    caveat: {type: [string, 'null']}
+    example_input: {objects: [transactions_enriched]}
+
+  - name: run_readonly_query
+    description: >
+      Executes one SELECT statement against the semantic views under the read-only
+      database role. The statement is validated first: a single SELECT, allow-listed
+      objects only, no eval schema.
+    side_effects: none
+    allowed_roles: [risk_ops, analyst, admin]
+    input_schema:
+      type: object
+      required: [sql]
+      properties:
+        sql: {type: string, minLength: 1, maxLength: 8000}
+        max_rows: {type: integer, minimum: 1, maximum: 500, default: 200}
+      additionalProperties: false
+    output_schema:
+      type: object
+      required: [columns, rows, row_count, truncated, elapsed_ms]
+      properties:
+        columns:
+          type: array
+          items:
+            type: object
+            required: [name, type]
+            properties:
+              name: {type: string}
+              type: {type: string}
+        rows:
+          type: array
+          items:
+            type: array
+            items: {}
+        row_count: {type: integer, minimum: 0}
+        truncated: {type: boolean}
+        elapsed_ms: {type: integer, minimum: 0}
+    errors: [UNSAFE_SQL, SQL_ERROR, TIMEOUT]
+    example_input:
+      sql: "SELECT currency, SUM(signed_amount) AS net FROM transactions_enriched GROUP BY currency"
+      max_rows: 50
+
+  - name: get_account_activity
+    description: Recent transactions of one account with the account's basic attributes.
+    side_effects: none
+    allowed_roles: [risk_ops, analyst, admin]
+    input_schema:
+      type: object
+      required: [account_id]
+      properties:
+        account_id: {type: integer}
+        from_date: {type: string, format: date}
+        to_date: {type: string, format: date}
+        limit: {type: integer, minimum: 1, maximum: 500, default: 100}
+      additionalProperties: false
+    output_schema:
+      type: object
+      required: [account, transactions]
+      properties:
+        account:
+          type: object
+          required: [account_id, account_type, currency, is_open]
+          properties:
+            account_id: {type: integer}
+            account_type: {type: string}
+            currency: {type: string}
+            is_open: {type: boolean}
+        transactions:
+          type: array
+          items:
+            type: object
+            required: [transaction_id, posted_at, transaction_type, direction, amount]
+            properties:
+              transaction_id: {type: integer}
+              posted_at: {type: string}
+              transaction_type: {type: string}
+              direction: {type: string}
+              amount: {type: number}
+              merchant_name: {type: [string, 'null']}
+    errors: [NOT_FOUND]
+    example_input: {account_id: 1042, limit: 20}
+
+  - name: detect_duplicates
+    description: >
+      Card payments with a merchant, with the same account, merchant, and amount, posted
+      0 to window_minutes after the previous one. Returns one finding per affected account.
+    side_effects: none
+    allowed_roles: [risk_ops, analyst, admin]
+    input_schema:
+      type: object
+      properties:
+        from_date: {type: string, format: date}
+        to_date: {type: string, format: date}
+        window_minutes: {type: integer, minimum: 1, maximum: 60, default: 15}
+        limit: {type: integer, minimum: 1, maximum: 200, default: 50}
+      additionalProperties: false
+    output_schema:
+      type: object
+      required: [findings, total_matches]
+      properties:
+        findings:
+          type: array
+          items: {$ref: '#/definitions/Finding'}
+        total_matches: {type: integer, minimum: 0}
+    example_input: {window_minutes: 15, limit: 20}
+
+  - name: detect_extreme_amounts
+    description: >
+      Transactions whose amount is above the given quantile of their own transaction type.
+      Returns the thresholds used so the agent can explain the result.
+    side_effects: none
+    allowed_roles: [risk_ops, analyst, admin]
+    input_schema:
+      type: object
+      properties:
+        quantile: {type: number, minimum: 0.9, maximum: 0.9999, default: 0.999}
+        transaction_type:
+          type: string
+          enum: [card_payment, direct_debit, transfer_out, transfer_in, atm_withdrawal, salary, fee, interest, refund]
+        from_date: {type: string, format: date}
+        to_date: {type: string, format: date}
+        limit: {type: integer, minimum: 1, maximum: 200, default: 50}
+      additionalProperties: false
+    output_schema:
+      type: object
+      required: [findings, thresholds]
+      properties:
+        findings:
+          type: array
+          items: {$ref: '#/definitions/Finding'}
+        thresholds:
+          type: object
+          description: Amount threshold per transaction type.
+          additionalProperties: {type: number}
+    example_input: {quantile: 0.999, transaction_type: transfer_out}
+
+  - name: detect_rapid_repeats
+    description: >
+      Several card payments from one account to one merchant inside a short window, any amounts. Returns one finding per affected account.
+      [Open] Confirm the defaults together with the anomaly generator.
+    side_effects: none
+    allowed_roles: [risk_ops, analyst, admin]
+    input_schema:
+      type: object
+      properties:
+        from_date: {type: string, format: date}
+        to_date: {type: string, format: date}
+        window_minutes: {type: integer, minimum: 1, maximum: 60, default: 10}
+        min_count: {type: integer, minimum: 2, maximum: 20, default: 3}
+        limit: {type: integer, minimum: 1, maximum: 200, default: 50}
+      additionalProperties: false
+    output_schema:
+      type: object
+      required: [findings, total_matches]
+      properties:
+        findings:
+          type: array
+          items: {$ref: '#/definitions/Finding'}
+        total_matches: {type: integer, minimum: 0}
+    example_input: {window_minutes: 10, min_count: 3}
+
+  - name: detect_off_hours_atm_bursts
+    description: >
+      Several ATM withdrawals from one account inside a short window during night hours (source timestamps, no timezone). Returns one finding per affected account.
+      [Open] Confirm the defaults together with the anomaly generator.
+    side_effects: none
+    allowed_roles: [risk_ops, analyst, admin]
+    input_schema:
+      type: object
+      properties:
+        from_date: {type: string, format: date}
+        to_date: {type: string, format: date}
+        start_hour: {type: integer, minimum: 0, maximum: 23, default: 0}
+        end_hour: {type: integer, minimum: 1, maximum: 24, default: 5}
+        window_minutes: {type: integer, minimum: 1, maximum: 240, default: 60}
+        min_count: {type: integer, minimum: 2, maximum: 20, default: 3}
+        limit: {type: integer, minimum: 1, maximum: 200, default: 50}
+      additionalProperties: false
+    output_schema:
+      type: object
+      required: [findings, total_matches]
+      properties:
+        findings:
+          type: array
+          items: {$ref: '#/definitions/Finding'}
+        total_matches: {type: integer, minimum: 0}
+    example_input: {min_count: 3}
+
+  - name: detect_large_transfers
+    description: >
+      Outgoing transfers far above the same account's median outgoing transfer. Returns one finding per affected account.
+      [Open] Confirm the defaults together with the anomaly generator.
+    side_effects: none
+    allowed_roles: [risk_ops, analyst, admin]
+    input_schema:
+      type: object
+      properties:
+        from_date: {type: string, format: date}
+        to_date: {type: string, format: date}
+        median_multiple: {type: number, minimum: 2, maximum: 1000, default: 10}
+        min_history: {type: integer, minimum: 1, maximum: 100, default: 5}
+        limit: {type: integer, minimum: 1, maximum: 200, default: 50}
+      additionalProperties: false
+    output_schema:
+      type: object
+      required: [findings, total_matches]
+      properties:
+        findings:
+          type: array
+          items: {$ref: '#/definitions/Finding'}
+        total_matches: {type: integer, minimum: 0}
+    example_input: {median_multiple: 10}
+
+  - name: create_approval_request
+    description: >
+      Creates a pending approval request for one of the allowed actions. Nothing is executed.
+      Repeating the same call (same idempotency key) returns the existing request.
+    side_effects: inserts one pending row and one audit entry
+    allowed_roles: [risk_ops, admin]
+    input_schema:
+      type: object
+      required: [action_type, payload, reason]
+      properties:
+        action_type:
+          type: string
+          enum: [flag_account_for_review, mark_transaction_suspicious, close_alert]
+        payload:
+          type: object
+          description: Validated by the Backend against action_payloads[action_type].
+          additionalProperties: true
+        reason: {type: string, minLength: 1, maxLength: 1000}
+        evidence:
+          type: object
+          additionalProperties: true
+      additionalProperties: false
+    output_schema:
+      type: object
+      required: [approval_id, status, already_existed]
+      properties:
+        approval_id: {type: string, format: uuid}
+        status: {type: string, enum: [pending]}
+        already_existed: {type: boolean}
+    errors: [FORBIDDEN, VALIDATION_ERROR]
+    example_input:
+      action_type: flag_account_for_review
+      payload: {account_id: 1042}
+      reason: Three identical card payments within 5 minutes.
+      evidence: {transaction_ids: [100234, 100235, 100236]}
+
+action_payloads:
+  flag_account_for_review:
+    type: object
+    required: [account_id]
+    properties:
+      account_id: {type: integer}
+    additionalProperties: false
+  mark_transaction_suspicious:
+    type: object
+    required: [account_id, transaction_ids, alert_type, severity]
+    properties:
+      account_id: {type: integer}
+      transaction_ids:
+        type: array
+        minItems: 1
+        maxItems: 50
+        items: {type: integer}
+      alert_type:
+        type: string
+        enum: [duplicate_card_payment, extreme_amount, rapid_repeat, off_hours_atm_burst, large_transfer]
+      severity:
+        type: string
+        enum: [low, medium, high]
+    additionalProperties: false
+  close_alert:
+    type: object
+    required: [alert_id]
+    properties:
+      alert_id: {type: string, format: uuid}
+    additionalProperties: false
