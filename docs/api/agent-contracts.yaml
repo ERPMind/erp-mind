@@ -1,0 +1,71 @@
+# Internal agent contracts inside the AI Service (days 1-2 draft, awaiting approval)
+version: 0.2.0
+definitions:
+  Error:
+    type: object
+    required: [code, message]
+    properties:
+      code: {type: string, description: ErrorCode from openapi.yaml}
+      message: {type: string}
+      details: {type: string, description: internal only}
+    additionalProperties: false
+  Evidence:
+    type: object
+    required: [kind, payload]
+    properties:
+      kind: {type: string, enum: [sql, citation, finding, approval]}
+      payload: {type: object, description: SqlArtifact, Citation, Finding or ProposedAction from openapi.yaml}
+    additionalProperties: false
+  AgentInput:
+    type: object
+    required: [request_id, question, language, user_role, history]
+    properties:
+      request_id: {type: string, format: uuid}
+      question: {type: string, minLength: 1, maxLength: 4000}
+      language: {type: string, enum: [en, ar]}
+      user_role: {type: string, enum: [risk_ops, analyst, admin]}
+      history:
+        type: array
+        maxItems: 20
+        items:
+          type: object
+          required: [role, content]
+          properties:
+            role: {type: string, enum: [user, assistant, system_event]}
+            content: {type: string}
+    additionalProperties: false
+  NodeResult:
+    type: object
+    required: [agent, status, text, evidence, errors]
+    properties:
+      agent: {type: string, enum: [sql, rag, risk, action]}
+      status: {type: string, enum: [ok, empty, failed]}
+      text: {type: string}
+      evidence: {type: array, items: {$ref: '#/definitions/Evidence'}}
+      errors: {type: array, items: {$ref: '#/definitions/Error'}}
+    additionalProperties: false
+graph:
+  clarify_below_confidence: 0.6   # starting value, tune after the routing test
+  nodes: [prepare_context, route, sql_agent, rag_agent, risk_agent, action_proposal, synthesize, output_guard]
+  edges:
+    - {from: start, to: prepare_context}
+    - {from: prepare_context, to: route}
+    - {from: route, to: end, when: confidence below threshold (needs_clarification)}
+    - {from: route, to: sql_agent, when: intent sql}
+    - {from: route, to: rag_agent, when: intent rag}
+    - {from: route, to: risk_agent, when: intent risk}
+    - {from: route, to: action_proposal, when: intent action_request without risk}
+    - {from: route, to: synthesize, when: intent smalltalk or out_of_scope}
+    - {from: risk_agent, to: action_proposal, when: action requested or warranted}
+    - {from: risk_agent, to: synthesize, when: no action}
+    - {from: sql_agent, to: synthesize}
+    - {from: rag_agent, to: synthesize}
+    - {from: action_proposal, to: synthesize}
+    - {from: synthesize, to: output_guard}
+    - {from: output_guard, to: end}
+  rules:
+    - Independent intents run in parallel and synthesize waits for all of them.
+    - An analyst never reaches action_proposal.
+    - An action request with no clear target ends as needs_clarification.
+    - If one parallel agent fails, return the other result with a notice.
+    - At most 8 tool calls and 60 seconds per run.
