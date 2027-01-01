@@ -1,0 +1,196 @@
+openapi: 3.0.3
+info:
+  title: ERP Mind AI Service Internal API
+  version: 0.2.0
+  description: |
+    Contract between the ERP Backend (caller) and the AI Service (provider). Not reachable from clients.
+    Owner: AI team. Consumer: Backend. Draft for team review.
+
+    ## Conventions
+
+    | Topic | Rule |
+    |---|---|
+    | Authentication | `Authorization: Bearer <service token>` from environment configuration. The user context is carried in the request body and trusted because of the service token. |
+    | Request id | The Backend sends `X-Request-ID`; it must equal `request_id` in the body. The AI Service uses it as the trace id and forwards it to every tool call. |
+    | State | The AI Service is stateless: the Backend sends the recent history with every request. |
+    | No resume endpoint | A run never waits for a human. A proposed action ends the run with `awaiting_approval`; the Backend owns the approval lifecycle. |
+    | Authorization | When `user.role` is `analyst` the agents must not propose actions. Tools enforce roles again on their side. |
+
+    ## Streaming
+
+    With `options.stream = true` (default) the response is `text/event-stream` with the events `routing`, `tool_call`,
+    `token`, `artifact` (schemas in the public `openapi.yaml`) and a last `final` event whose data is `AgentResult`.
+    On a run failure the last event is `error` (public `ErrorEvent`). With `options.stream = false` the response is one `AgentResult`.
+    The Backend adds `run_started`, stores the assistant message, and replaces `final.data` with the public `FinalEvent`.
+servers:
+  - url: http://ai-service:8001
+    description: Docker Compose network
+security:
+  - serviceToken: []
+paths:
+  /internal/v1/agent/invoke:
+    post:
+      operationId: invokeAgent
+      summary: Run the agent graph for one user message
+      parameters:
+        - name: X-Request-ID
+          in: header
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentRequest'
+      responses:
+        '200':
+          description: The run produced a result (or is streaming).
+          content:
+            text/event-stream:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentResult'
+        '401':
+          description: Missing or invalid service token.
+          content:
+            application/json:
+              schema:
+                $ref: './openapi.yaml#/components/schemas/Error'
+        '422':
+          description: Invalid request body.
+          content:
+            application/json:
+              schema:
+                $ref: './openapi.yaml#/components/schemas/Error'
+        '503':
+          description: The AI Service cannot reach the LLM or the tool server.
+          content:
+            application/json:
+              schema:
+                $ref: './openapi.yaml#/components/schemas/Error'
+      x-sse-events:
+        routing: './openapi.yaml#/components/schemas/RoutingEvent'
+        tool_call: './openapi.yaml#/components/schemas/ToolCallEvent'
+        token: './openapi.yaml#/components/schemas/TokenEvent'
+        artifact: './openapi.yaml#/components/schemas/ArtifactEvent'
+        final: '#/components/schemas/AgentResult'
+        error: './openapi.yaml#/components/schemas/ErrorEvent'
+  /internal/v1/health:
+    get:
+      operationId: getAiHealth
+      summary: Liveness check
+      security: []
+      responses:
+        '200':
+          description: The process is running.
+          content:
+            application/json:
+              schema:
+                $ref: './openapi.yaml#/components/schemas/Health'
+  /internal/v1/ready:
+    get:
+      operationId: getAiReady
+      summary: Readiness check (LLM provider, tool server, and knowledge database reachable)
+      security: []
+      responses:
+        '200':
+          description: All dependencies are reachable.
+          content:
+            application/json:
+              schema:
+                $ref: './openapi.yaml#/components/schemas/Ready'
+        '503':
+          description: At least one dependency is unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: './openapi.yaml#/components/schemas/Ready'
+components:
+  securitySchemes:
+    serviceToken:
+      type: http
+      scheme: bearer
+  schemas:
+    AgentUser:
+      type: object
+      required: [user_id, role, locale]
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        role:
+          $ref: './openapi.yaml#/components/schemas/Role'
+        locale:
+          $ref: './openapi.yaml#/components/schemas/Locale'
+    HistoryMessage:
+      type: object
+      required: [role, content]
+      properties:
+        role:
+          type: string
+          enum: [user, assistant, system_event]
+        content:
+          type: string
+          maxLength: 8000
+    AgentOptions:
+      type: object
+      properties:
+        stream:
+          type: boolean
+          default: true
+    AgentRequest:
+      type: object
+      required: [request_id, session_id, user, message]
+      properties:
+        request_id:
+          type: string
+          format: uuid
+        session_id:
+          type: string
+          format: uuid
+        user:
+          $ref: '#/components/schemas/AgentUser'
+        message:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        history:
+          type: array
+          description: The most recent messages, oldest first. The Backend sends at most 20.
+          maxItems: 20
+          items:
+            $ref: '#/components/schemas/HistoryMessage'
+        options:
+          $ref: '#/components/schemas/AgentOptions'
+    AgentResult:
+      type: object
+      required: [status, answer_text, language, intents, not_found]
+      properties:
+        status:
+          $ref: './openapi.yaml#/components/schemas/RunStatus'
+        answer_text:
+          type: string
+        language:
+          $ref: './openapi.yaml#/components/schemas/Locale'
+        artifacts:
+          $ref: './openapi.yaml#/components/schemas/Artifacts'
+        intents:
+          type: array
+          description: Routes chosen by the Orchestrator; same values as RoutingEvent. Empty if the run failed before routing.
+          items:
+            type: string
+            enum: [sql, rag, risk, action_request, smalltalk, out_of_scope]
+        not_found:
+          type: boolean
+          description: True when document search ran and found no evidence that supports an answer. False otherwise.
+        error_code:
+          allOf:
+            - $ref: './openapi.yaml#/components/schemas/ErrorCode'
+          nullable: true
+        usage:
+          $ref: './openapi.yaml#/components/schemas/Usage'
